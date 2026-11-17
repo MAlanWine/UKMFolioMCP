@@ -26,6 +26,14 @@ _DEFAULT_SEARCH_PATHS = (
 
 DEFAULT_TIMEZONE = "Asia/Kuala_Lumpur"
 
+# How download_document hands files over:
+#   "link"  - return Folio download links for the user's logged-in browser
+#             (works however the server is deployed: HTTP, MCPHub, Docker …)
+#   "local" - save files into a directory on this machine: the one the AI
+#             passes, else ``download_dir`` from the config
+DOWNLOAD_MODES = ("link", "local")
+DEFAULT_DOWNLOAD_MODE = "link"
+
 
 @dataclass
 class Config:
@@ -39,6 +47,9 @@ class Config:
     # HTTP transport defaults (overridable via CLI)
     host: str = "127.0.0.1"
     port: int = 8000
+    download_mode: str = DEFAULT_DOWNLOAD_MODE
+    # Default save directory for "local" mode (absolute path; None = AI must pass one)
+    download_dir: str | None = None
 
     def as_login_dict(self) -> dict:
         """Shape expected by the auth module."""
@@ -77,12 +88,32 @@ def _resolve_path(path: str | os.PathLike | None) -> Path:
     )
 
 
+def validate_download_mode(mode: str) -> str:
+    mode = str(mode).strip().lower()
+    if mode not in DOWNLOAD_MODES:
+        raise ValueError(
+            f"Invalid download_mode {mode!r}; expected one of: "
+            f"{', '.join(DOWNLOAD_MODES)}")
+    return mode
+
+
+def validate_download_dir(path) -> str | None:
+    if path is None or not str(path).strip():
+        return None
+    p = Path(str(path).strip()).expanduser()
+    if not p.is_absolute():
+        raise ValueError(f"download_dir must be an absolute path, got {str(path)!r}")
+    return str(p)
+
+
 def load_config(path: str | os.PathLike | None = None) -> Config:
     """Load and validate configuration from ``config.json``.
 
     Environment variables ``UKMFOLIO_USERNAME`` / ``UKMFOLIO_PASSWORD`` override
     the corresponding file fields when set (handy for server deployments that
-    keep the file free of plaintext credentials).
+    keep the file free of plaintext credentials). ``UKMFOLIO_DOWNLOAD_MODE`` /
+    ``UKMFOLIO_DOWNLOAD_DIR`` likewise override ``download_mode`` /
+    ``download_dir``.
     """
     config_path = _resolve_path(path)
     with open(config_path, "r", encoding="utf-8") as f:
@@ -110,4 +141,9 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
         timezone=raw.get("timezone", DEFAULT_TIMEZONE),
         host=raw.get("host", "127.0.0.1"),
         port=int(raw.get("port", 8000)),
+        download_mode=validate_download_mode(
+            os.environ.get("UKMFOLIO_DOWNLOAD_MODE")
+            or raw.get("download_mode", DEFAULT_DOWNLOAD_MODE)),
+        download_dir=validate_download_dir(
+            os.environ.get("UKMFOLIO_DOWNLOAD_DIR") or raw.get("download_dir")),
     )

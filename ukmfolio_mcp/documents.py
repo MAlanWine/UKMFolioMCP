@@ -13,13 +13,21 @@ type (verified live against UKMFolio):
 
 Text extraction supports PDF, DOCX, PPTX, XLSX, plain text and HTML. Unknown
 binary types are downloaded but returned without extracted text.
+
+Files can also be saved to a local directory (``prepare_download_dir`` +
+``save_file``), streamed straight to disk under a sanitized filename, or
+handed over as browser download links (``browser_download_url``).
 """
 
 from __future__ import annotations
 
 import io
+import itertools
+import os
 import re
-from urllib.parse import unquote, urlparse
+import secrets
+from pathlib import Path
+from urllib.parse import parse_qsl, unquote, urlencode, urlparse
 
 import requests
 
@@ -28,6 +36,9 @@ from .moodle import SessionExpired
 
 _PLUGINFILE_RE = re.compile(r"https?://[^\s\"'<>\\]*?/pluginfile\.php/[^\s\"'<>\\]*")
 _MAX_BYTES = 25 * 1024 * 1024  # 25 MB safety cap per file
+_MAX_SAVE_BYTES = 500 * 1024 * 1024  # 500 MB cap per file saved to disk
+_UNSAFE_CHARS_RE = re.compile(r'[\x00-\x1f<>:"/\\|?*]')
+_MAX_NAME_BYTES = 200  # stay well under the usual 255-byte filename limit
 
 
 # --- file resolution --------------------------------------------------------
@@ -38,10 +49,18 @@ def _filename_from_url(url: str) -> str:
     return unquote(name) or "file"
 
 
-def _pluginfile_links(html: str) -> list[str]:
+def _pluginfile_links(html: str, component: str | None = None) -> list[str]:
+    """``pluginfile.php`` links in ``html``.
+
+    With ``component`` (e.g. ``"mod_folder"``) keep only that module's own
+    files — the page also links site logos, favicons and block images.
+    """
+    marker = f"/{component}/content/" if component else None
     seen: list[str] = []
     for m in _PLUGINFILE_RE.findall(html):
         link = m.split("&amp;")[0] if "&amp;" in m else m
+        if marker and marker not in link:
+            continue
         if link not in seen:
             seen.append(link)
     return seen
@@ -75,7 +94,7 @@ def resolve_files(session, base_url, cmid: int, module_type: str) -> dict:
                 {"filename": _filename_from_url(loc), "file_url": loc})
         else:
             _check_login_redirect(r)
-            for link in _pluginfile_links(r.text):
+            for link in _pluginfile_links(r.text, "mod_resource"):
                 result["files"].append(
                     {"filename": _filename_from_url(link), "file_url": link})
 
@@ -84,7 +103,7 @@ def resolve_files(session, base_url, cmid: int, module_type: str) -> dict:
                         params={"id": cmid}, timeout=30)
         r.raise_for_status()
         _check_login_redirect(r)
-        for link in _pluginfile_links(r.text):
+        for link in _pluginfile_links(r.text, "mod_folder"):
             result["files"].append(
                 {"filename": _filename_from_url(link), "file_url": link})
 
@@ -112,21 +131,27 @@ def resolve_files(session, base_url, cmid: int, module_type: str) -> dict:
 
 # --- download ---------------------------------------------------------------
 
+def _response_meta(resp: requests.Response, file_url: str) -> tuple[str, str]:
+    """``(filename, content_type)`` from a file response's headers."""
+    content_type = (resp.headers.get("Content-Type") or "").split(";")[0].strip()
+
+    filename = None
+    disp = resp.headers.get("Content-Disposition", "")
+    m = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";]+)"?', disp)
+    if m:
+        filename = unquote(m.group(1).strip())
+    if not filename:
+        filename = _filename_from_url(file_url)
+    return filename, content_type
+
+
 def download_file(session, file_url: str) -> tuple[str, str, bytes]:
     """Download a file URL. Returns ``(filename, content_type, data)``."""
     r = session.get(file_url, stream=True, timeout=60)
     r.raise_for_status()
     _check_login_redirect(r)
 
-    content_type = (r.headers.get("Content-Type") or "").split(";")[0].strip()
-
-    filename = None
-    disp = r.headers.get("Content-Disposition", "")
-    m = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";]+)"?', disp)
-    if m:
-        filename = unquote(m.group(1).strip())
-    if not filename:
-        filename = _filename_from_url(file_url)
+    filename, content_type = _response_meta(r, file_url)
 
     chunks = bytearray()
     for chunk in r.iter_content(chunk_size=65536):
@@ -136,6 +161,134 @@ def download_file(session, file_url: str) -> tuple[str, str, bytes]:
             raise ValueError(
                 f"File exceeds {_MAX_BYTES // (1024 * 1024)} MB cap: {filename}")
     return filename, content_type, bytes(chunks)
+
+
+def browser_download_url(file_url: str) -> str:
+    """``file_url`` with ``forcedownload=1`` so Moodle sends it as a download.
+
+    The link needs the user's own Folio login in their browser.
+    """
+    u = urlparse(file_url)
+    query = [(k, v) for k, v in parse_qsl(u.query, keep_blank_values=True)
+             if k != "forcedownload"]
+    query.append(("forcedownload", "1"))
+    return u._replace(query=urlencode(query)).geturl()
+
+
+# --- save to disk -----------------------------------------------------------
+
+def prepare_download_dir(download_dir) -> Path:
+    """Validate ``download_dir`` and create it if missing.
+
+    It must be an absolute path (the caller cannot know the server's working
+    directory). An existing path must be a writable directory; a missing one
+    is created only if its nearest existing ancestor is writable. Returns the
+    resolved directory.
+    """
+    if download_dir is None or not str(download_dir).strip():
+        raise ValueError(
+            "download_dir is required: pass an absolute path to a directory "
+            "on the machine running this MCP server, or set download_dir in "
+            "config.json")
+    path = Path(str(download_dir).strip()).expanduser()
+    if not path.is_absolute():
+        raise ValueError(
+            f"download_dir must be an absolute path, got {str(download_dir)!r}")
+    path = path.resolve()
+
+    if path.exists():
+        if not path.is_dir():
+            raise NotADirectoryError(f"download_dir is not a directory: {path}")
+    else:
+        ancestor = path.parent
+        while not ancestor.exists():
+            ancestor = ancestor.parent
+        if not ancestor.is_dir():
+            raise NotADirectoryError(
+                f"cannot create {path}: {ancestor} is not a directory")
+        if not os.access(ancestor, os.W_OK | os.X_OK):
+            raise PermissionError(
+                f"cannot create {path}: no write permission on {ancestor}")
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            raise PermissionError(
+                f"cannot create {path}: {e.strerror or e}") from e
+
+    if not os.access(path, os.W_OK | os.X_OK):
+        raise PermissionError(f"no write permission on download_dir: {path}")
+    return path
+
+
+def safe_filename(name: str) -> str:
+    """Reduce a server-supplied filename to a single safe path component."""
+    name = (name or "").replace("\\", "/").rsplit("/", 1)[-1]
+    name = _UNSAFE_CHARS_RE.sub("_", name).strip().strip(".").strip()
+    if not name:
+        name = "file"
+    stem, suffix = os.path.splitext(name)
+    if len(suffix.encode()) > 20:
+        stem, suffix = name, ""
+    while len((stem + suffix).encode()) > _MAX_NAME_BYTES and stem:
+        stem = stem[:-1]
+    return (stem.rstrip() or "file") + suffix
+
+
+def _unique_path(directory: Path, filename: str) -> Path:
+    target = directory / filename
+    if not target.exists() and not target.is_symlink():
+        return target
+    stem, suffix = os.path.splitext(filename)
+    for i in itertools.count(1):
+        target = directory / f"{stem} ({i}){suffix}"
+        if not target.exists() and not target.is_symlink():
+            return target
+
+
+def save_file(session, file_url: str, directory: Path,
+              overwrite: bool = False) -> dict:
+    """Stream ``file_url`` into ``directory`` (from ``prepare_download_dir``).
+
+    Writes to a hidden ``.part`` file first and renames it into place, so a
+    failed download never leaves a truncated file. Without ``overwrite`` an existing
+    name gets a `` (1)``, `` (2)``… suffix. Returns
+    ``{"filename","path","content_type","size_bytes"}``.
+    """
+    r = session.get(file_url, stream=True, timeout=60)
+    try:
+        r.raise_for_status()
+        _check_login_redirect(r)
+        filename, content_type = _response_meta(r, file_url)
+
+        name = safe_filename(filename)
+        target = directory / name if overwrite else _unique_path(directory, name)
+        if target.parent != directory:  # defence in depth; name has no separators
+            raise ValueError(f"refusing to write outside download_dir: {target}")
+        if target.is_dir():
+            raise IsADirectoryError(f"a directory already exists at {target}")
+
+        # O_EXCL: create a fresh file, never follow a planted symlink.
+        part = directory / f".{target.name}.{secrets.token_hex(4)}.part"
+        fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+        size = 0
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                for chunk in r.iter_content(chunk_size=65536):
+                    size += len(chunk)
+                    if size > _MAX_SAVE_BYTES:
+                        raise ValueError(
+                            f"File exceeds {_MAX_SAVE_BYTES // (1024 * 1024)} "
+                            f"MB cap: {filename}")
+                    fh.write(chunk)
+            os.replace(part, target)
+        except BaseException:
+            part.unlink(missing_ok=True)
+            raise
+    finally:
+        r.close()
+
+    return {"filename": target.name, "path": str(target),
+            "content_type": content_type, "size_bytes": size}
 
 
 # --- text extraction --------------------------------------------------------

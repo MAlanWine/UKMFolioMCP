@@ -298,6 +298,71 @@ class UKMFolioClient:
 
         return result
 
+    def _resolve_for_download(self, cmid: int, module_type: str) -> tuple[dict, list]:
+        """Resolve a document for download -> ``(result_skeleton, files)``."""
+        resolved = self._call(
+            lambda s, k: documents.resolve_files(
+                s, self.base_url, cmid, module_type))
+        result = {
+            "cmid": cmid,
+            "type": resolved["type"],
+            "external_url": resolved.get("external_url"),
+            "files": [],
+        }
+        if resolved["type"] in ("page", "book"):
+            result["note"] = ("page/book content is HTML, not a file — use "
+                              "read_document to get its text")
+        elif resolved["type"] == "url":
+            result["note"] = "url module is an external link; nothing to download"
+        elif not resolved["files"]:
+            result["note"] = "no downloadable files found"
+        return result, resolved["files"]
+
+    def get_download_links(self, cmid: int,
+                           module_type: str = "resource") -> dict:
+        """Browser download links for a document's file(s) (``link`` mode)."""
+        result, files = self._resolve_for_download(cmid, module_type)
+        for f in files:
+            entry = {"filename": f["filename"],
+                     "download_url": documents.browser_download_url(f["file_url"])}
+            if images.is_image_name(f["filename"]):
+                entry["is_image"] = True
+            result["files"].append(entry)
+        if files:
+            result["note"] = _DOWNLOAD_LINK_NOTE
+        return result
+
+    def download_document(self, cmid: int, module_type: str = "resource",
+                          download_dir: str | None = None,
+                          overwrite: bool = False) -> dict:
+        """Save a document's file(s) into ``download_dir`` (``local`` mode).
+
+        Falls back to ``download_dir`` from the config when none is passed.
+        """
+        if download_dir is None or not str(download_dir).strip():
+            download_dir = self.config.download_dir
+        # Validate before touching the network so a bad path fails fast.
+        directory = documents.prepare_download_dir(download_dir)
+        result, files = self._resolve_for_download(cmid, module_type)
+        result["download_dir"] = str(directory)
+
+        for f in files:
+            entry = {"filename": f["filename"], "file_url": f["file_url"]}
+            try:
+                entry.update(self._call(
+                    lambda s, k, url=f["file_url"]:
+                    documents.save_file(s, url, directory, overwrite=overwrite)))
+            except SessionExpired:
+                raise
+            except Exception as e:
+                entry["error"] = f"download failed: {type(e).__name__}: {e}"
+            if images.is_image_name(entry["filename"], entry.get("content_type")):
+                entry["is_image"] = True
+            result["files"].append(entry)
+
+        result["saved_count"] = sum(1 for f in result["files"] if "path" in f)
+        return result
+
     # --- images -------------------------------------------------------------
 
     def list_images(self, course_id=None, course=None,
@@ -361,6 +426,8 @@ class UKMFolioClient:
 
 
 _VIEW_IMAGE_NOTE = "image file — call view_image(file_url) to see its content"
+_DOWNLOAD_LINK_NOTE = ("open download_url in a browser that is logged in to "
+                       "UKM Folio; give the user the links as-is")
 
 
 def _truncate(text: str, max_chars: int) -> tuple[str, bool]:

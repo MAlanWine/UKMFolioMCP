@@ -5,5 +5,7 @@
     "sso_url": "https://sso.ukm.my",
     "timezone": "Asia/Kuala_Lumpur",
     "host": "127.0.0.1",
-    "port": 8000
+    "port": 8000,
+    "download_mode": "link",
+    "download_dir": null
 }

@@ -36,7 +36,7 @@ The login and data-access logic is carried over from the battle-tested [`UKMFoli
 
 ## Features & Tools at a Glance
 
-The server exposes 11 tools:
+The server exposes 12 tools:
 
 | Tool | What it does |
 |------|------|
@@ -47,6 +47,7 @@ The server exposes 11 tools:
 | `get_discussion` | Fetch the full post thread of one discussion (body HTML + plain text) |
 | `list_documents` | List a course's documents (resource/folder/url/page/book), giving each `cmid` and `type` |
 | `read_document` | Download a document and **extract its body text** (PDF/DOCX/PPTX/XLSX/TXT/HTML) |
+| `download_document` | Get a document's **original file(s)**: browser download links (default), or save to a local folder |
 | `list_modules` | List every kind of activity module in a course (to discover a cmid / inspect course structure) |
 | `list_images` | List every image teachers posted in a course (forum posts, labels, sections, pages, image files), each with an `image_url` |
 | `view_image` | Fetch one image by `image_url` and **return the image itself** so the AI can read it (auto-downscaled) |
@@ -56,7 +57,7 @@ The server exposes 11 tools:
 
 - Most tools take an optional `course` filter, which accepts a **course id**, a **course code** (e.g. `TTTN2423`), or **any substring of the course name**. If omitted, the tool covers all enrolled courses.
 - Time fields are returned in two forms: **unix seconds** (e.g. `deadline`) and an **ISO-8601 local-time string** (e.g. `deadline_local`, defaulting to Malaysia time `Asia/Kuala_Lumpur`).
-- The standard document-reading flow: call `list_documents` first to obtain `cmid` and `type`, then `read_document(cmid, type)`.
+- The standard document-reading flow: call `list_documents` first to obtain `cmid` and `type`, then `read_document(cmid, type)`. For the original file use `download_document(cmid, type)`.
 - **Images are identified by their URL.** Wherever an image appears, results carry an `images` list (each entry has an `image_url`), post text marks its position inline as `[image: <alt> | <image_url>]`, and files that are images get `is_image: true`. Pass the URL to `view_image` to see it.
 
 ---
@@ -117,7 +118,9 @@ cp config.example.json config.json
     "sso_url": "https://sso.ukm.my",
     "timezone": "Asia/Kuala_Lumpur",
     "host": "127.0.0.1",
-    "port": 8000
+    "port": 8000,
+    "download_mode": "link",
+    "download_dir": null
 }
 ```
 
@@ -130,9 +133,12 @@ cp config.example.json config.json
 | `timezone` | | Timezone used for time fields, defaults to `Asia/Kuala_Lumpur` |
 | `host` | | Default listen address in HTTP mode, defaults to `127.0.0.1` (overridable via `--host`) |
 | `port` | | Default port in HTTP mode, defaults to `8000` (overridable via `--port`) |
+| `download_mode` | | How `download_document` hands over files: `link` (default, browser download links) or `local` (save to a directory the AI passes; only for a server on your own machine). Overridable via `--download-mode` or `UKMFOLIO_DOWNLOAD_MODE` |
+| `download_dir` | | Default save directory for `local` mode (absolute path), used when the AI doesn't pass one. Defaults to `null` (the AI must pass one). Ignored in `link` mode. Overridable via `UKMFOLIO_DOWNLOAD_DIR` |
 
 **Credential / config-file lookup order:**
 
+- Environment variables `UKMFOLIO_DOWNLOAD_MODE` / `UKMFOLIO_DOWNLOAD_DIR` likewise take precedence over `download_mode` / `download_dir` (handy on MCPHub / Docker).
 - Credentials: the environment variables `UKMFOLIO_USERNAME` / `UKMFOLIO_PASSWORD` take precedence over the file (handy for server deployments so passwords never hit disk in plaintext).
 - Config-file path: `--config <path>` → env var `UKMFOLIO_CONFIG` → `config.json` in the project root → `config.json` in the current working directory.
 
@@ -179,6 +185,7 @@ Normal output looks like:
 | `--stdio` | Communicate over standard input/output (default). The MCP client spawns this process itself. |
 | `--http-server` | Start a streamable-HTTP (SSE) service with its endpoint at `/mcp`. |
 | `--host` / `--port` | Override the listen address / port from config.json (only meaningful in HTTP mode). |
+| `--download-mode` | `link` or `local`; overrides `download_mode` from config.json. |
 | `--config <path>` | Specify the config-file path. |
 | `--check` | Only test login and print stats, then exit. |
 
@@ -458,7 +465,68 @@ Return differences by `type`:
 - Image files (PNG/JPG/…) are **not** downloaded here: the entry gets `is_image: true` and a `note` — pass its `file_url` to `view_image`.
 - `page` / `book` bodies that embed images also return an `images` list.
 
-### 8. `list_modules`
+### 8. `download_document`
+
+Get a document's **original file(s)** (PDF, slides, zip, video …) rather than its text. What it does depends on `download_mode` in `config.json`, and the tool's parameters change with it — the AI only ever sees the signature for the active mode.
+
+**`link` mode (default)** — returns download links. Open them in a browser that is logged in to UKM Folio; the server never touches the file. Works however the server is deployed (HTTP, MCPHub, Docker …) with no extra ports.
+
+| Parameter | Type | Default | Description |
+|------|------|------|------|
+| `cmid` | int | — | From `list_documents`' `cmid` |
+| `type` | string | `"resource"` | From `list_documents`' `type` |
+
+There is no `download_dir` in this mode; if the AI passes one anyway, the call fails instead of silently ignoring it.
+
+```jsonc
+{
+  "cmid": 47726,
+  "type": "resource",
+  "external_url": null,
+  "files": [
+    {
+      "filename": "LMCR2412 - Table 4 ... FORM.pdf",
+      "download_url": "https://ukmfoliov2.ukm.my/pluginfile.php/91861/mod_resource/content/1/...FORM.pdf?forcedownload=1"
+    }
+  ],
+  "note": "open download_url in a browser that is logged in to UKM Folio; ..."
+}
+```
+
+**`local` mode** — saves the files on the machine running the server. Use it only when the server runs on your own computer (local stdio).
+
+| Parameter | Type | Default | Description |
+|------|------|------|------|
+| `cmid` | int | — | From `list_documents`' `cmid` |
+| `type` | string | `"resource"` | From `list_documents`' `type` |
+| `download_dir` | string | config `download_dir` | Absolute path of the directory to save into; created if missing. Overrides the configured default; **required** when no default is configured |
+| `overwrite` | bool | `false` | Replace same-named files; otherwise ` (1)`, ` (2)` … is appended |
+
+```jsonc
+{
+  "cmid": 47726,
+  "type": "resource",
+  "download_dir": "/Users/me/Downloads/UKMFolio",
+  "saved_count": 1,
+  "files": [
+    {
+      "filename": "LMCR2412 - Table 4 ... FORM.pdf",
+      "file_url": "https://ukmfoliov2.ukm.my/pluginfile.php/91861/...FORM.pdf",
+      "path": "/Users/me/Downloads/UKMFolio/LMCR2412 - Table 4 ... FORM.pdf",
+      "content_type": "application/pdf",
+      "size_bytes": 164485
+    }
+  ]
+}
+```
+
+- `download_dir` is checked before anything is downloaded: missing (neither passed nor configured), relative, not a directory or not writable (or, if it must be created, its parent not writable) → error.
+- Filenames from the server are reduced to a single safe name (no `/`, `..` or control characters), so nothing can be written outside `download_dir`.
+- Each file streams into a hidden `.part` file that is renamed into place only when complete — a failed download leaves nothing behind. Cap: 500 MB per file.
+- If one file of a folder fails, it gets an `error` and the rest are still saved.
+- Both modes: `folder` returns every file in it; `url` returns only `external_url`; `page` / `book` have no file (use `read_document`).
+
+### 9. `list_modules`
 
 List **every kind** of module in a course (not just documents) — used to discover an activity's `cmid` or browse the course structure.
 
@@ -468,7 +536,7 @@ List **every kind** of module in a course (not just documents) — used to disco
 
 Returns each module's `cmid`, `name`, `type`, `url`, `section`, and `course_id`.
 
-### 9. `list_images`
+### 10. `list_images`
 
 List every image teachers have posted, each with an `image_url` to pass to `view_image`.
 
@@ -499,7 +567,7 @@ List every image teachers have posted, each with an `image_url` to pass to `view
 
 `source` is one of `forum_post`, `section`, `label`, `page`, `book`, `resource`, `folder`, or another activity type (e.g. `assign`) whose description is shown on the course page. Non-forum items carry `cmid` and `section` instead of `discussion_id`/`post_id`. Theme icons, the site logo and sidebar-block images are filtered out.
 
-### 10. `view_image`
+### 11. `view_image`
 
 Fetch an image and return it as MCP image content, so the AI can actually read it (text on a poster, a QR code, a timetable …).
 
@@ -521,7 +589,7 @@ Returns two content blocks: a JSON text block with metadata, then the image.
 - Externally hosted images are fetched **without** cookies, and loopback/private addresses are refused.
 - JPEG/PNG/GIF/WEBP within limits pass through unchanged; larger images are downscaled, and other formats (BMP, TIFF …) are converted to JPEG (or PNG when transparent). SVG is not supported.
 
-### 11. `whoami`
+### 12. `whoami`
 
 Diagnostic tool, no parameters.
 
@@ -546,6 +614,7 @@ Once a client is connected, you can simply ask in natural language and the AI wi
 - **"Any recent announcements for TTTN2423?"** → `list_announcements(course="TTTN2423", limit=5)`
 - **"Read TTTN2423's Course Proforma and summarize the grade breakdown."** → `list_documents(course="TTTN2423")` to find the cmid → `read_document(cmid, "resource")` → summarize from the extracted text
 - **"Which course's slides got updated this week, and what do they cover?"** → `list_documents` + `read_document` (folder/resource)
+- **"Download all the slides for TTTN2423."** → `list_documents(course="TTTN2423")` → `download_document(cmid, "folder")` for each match
 - **"Give me the full content of this announcement and any follow-up replies."** → `get_discussion(discussion_id)`
 - **"What did the TTTC3213 lecturer's welcome poster say?"** → `list_announcements(course="TTTC3213")` → the item's `images[0].image_url` → `view_image(image_url)`
 - **"Did any teacher post a WhatsApp/Telegram group QR code?"** → `list_images()` → `view_image` on the likely candidates

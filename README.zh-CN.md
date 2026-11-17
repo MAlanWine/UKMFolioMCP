@@ -36,7 +36,7 @@
 
 ## 功能与工具一览
 
-服务器对外暴露 11 个工具：
+服务器对外暴露 12 个工具：
 
 | 工具 | 作用 |
 |------|------|
@@ -47,6 +47,7 @@
 | `get_discussion` | 拉取某条讨论的完整帖子串（含正文 HTML 与纯文本） |
 | `list_documents` | 列出某课程的文档（resource/folder/url/page/book），给出 `cmid` 和 `type` |
 | `read_document` | 下载文档并**提取正文文字**（PDF/DOCX/PPTX/XLSX/TXT/HTML） |
+| `download_document` | 获取文档的**原始文件**：浏览器下载链接（默认），或保存到本地目录 |
 | `list_modules` | 列出课程里所有类型的活动模块（用来发现 cmid / 看课程结构） |
 | `list_images` | 列出课程里老师发的所有图片（论坛帖、标签、章节说明、page、图片文件），每张带一个 `image_url` |
 | `view_image` | 按 `image_url` 取回一张图片，**直接返回图片本身**给 AI 读取（自动缩放） |
@@ -56,7 +57,7 @@
 
 - 大多数工具有一个可选的 `course` 过滤参数，可填 **课程 id**、**课程代码**（如 `TTTN2423`）或**课程名的任意子串**；不填则覆盖所有已选课程。
 - 时间字段同时返回 **unix 秒**（如 `deadline`）和 **ISO-8601 本地时间字符串**（如 `deadline_local`，默认马来西亚时区 `Asia/Kuala_Lumpur`）。
-- 读文档的标准流程：先 `list_documents` 拿到 `cmid` 和 `type`，再 `read_document(cmid, type)`。
+- 读文档的标准流程：先 `list_documents` 拿到 `cmid` 和 `type`，再 `read_document(cmid, type)`。要原始文件则用 `download_document(cmid, type)`。
 - **图片以 URL 作为唯一标识。** 凡是出现图片的地方，结果里都有 `images` 列表（每项带 `image_url`），帖子正文在原位置插入 `[image: <alt> | <image_url>]` 标记，图片类文件带 `is_image: true`。把 URL 传给 `view_image` 即可看图。
 
 ---
@@ -117,7 +118,9 @@ cp config.example.json config.json
     "sso_url": "https://sso.ukm.my",
     "timezone": "Asia/Kuala_Lumpur",
     "host": "127.0.0.1",
-    "port": 8000
+    "port": 8000,
+    "download_mode": "link",
+    "download_dir": null
 }
 ```
 
@@ -130,9 +133,12 @@ cp config.example.json config.json
 | `timezone` | | 时间字段使用的时区，默认 `Asia/Kuala_Lumpur` |
 | `host` | | HTTP 模式默认监听地址，默认 `127.0.0.1`（可被 `--host` 覆盖） |
 | `port` | | HTTP 模式默认端口，默认 `8000`（可被 `--port` 覆盖） |
+| `download_mode` | | `download_document` 交付文件的方式：`link`（默认，返回浏览器下载链接）或 `local`（保存到 AI 传入的目录，仅适用于服务器跑在你自己电脑上）。可被 `--download-mode` 或 `UKMFOLIO_DOWNLOAD_MODE` 覆盖 |
+| `download_dir` | | `local` 模式的默认保存目录（绝对路径），AI 没传 `download_dir` 时使用。默认 `null`（AI 必须传）。`link` 模式下不生效。可被 `UKMFOLIO_DOWNLOAD_DIR` 覆盖 |
 
 **凭据 / 配置文件的查找顺序：**
 
+- 环境变量 `UKMFOLIO_DOWNLOAD_MODE` / `UKMFOLIO_DOWNLOAD_DIR` 同样优先于 `download_mode` / `download_dir`（方便在 MCPHub / Docker 里配置）。
 - 账号密码：环境变量 `UKMFOLIO_USERNAME` / `UKMFOLIO_PASSWORD` 优先于文件（适合服务器部署，避免明文落盘）。
 - 配置文件路径：`--config <路径>` → 环境变量 `UKMFOLIO_CONFIG` → 项目根目录的 `config.json` → 当前工作目录的 `config.json`。
 
@@ -179,6 +185,7 @@ cp config.example.json config.json
 | `--stdio` | 用标准输入输出通信（默认）。MCP 客户端会自己拉起这个进程。 |
 | `--http-server` | 启动一个 streamable-HTTP（SSE）服务，端点在 `/mcp`。 |
 | `--host` / `--port` | 覆盖 config.json 里的监听地址 / 端口（仅 HTTP 模式有意义）。 |
+| `--download-mode` | `link` 或 `local`，覆盖 config.json 里的 `download_mode`。 |
 | `--config <路径>` | 指定配置文件路径。 |
 | `--check` | 仅测试登录并打印统计，然后退出。 |
 
@@ -458,7 +465,68 @@ claude mcp add ukmfolio -- /home/alanwine/PyVenv/bin/python -m ukmfolio_mcp \
 - 图片文件（PNG/JPG/…）在这里**不下载**：条目带 `is_image: true` 和一条 `note`，把 `file_url` 传给 `view_image` 即可。
 - `page` / `book` 正文里嵌入的图片会额外返回 `images` 列表。
 
-### 8. `list_modules`
+### 8. `download_document`
+
+拿到文档的**原始文件**（PDF、PPT、zip、视频 …），而不是正文文字。具体行为由 `config.json` 里的 `download_mode` 决定，工具参数也会随之变化 —— AI 只会看到当前模式对应的参数。
+
+**`link` 模式（默认）**：返回下载链接，在已登录 UKM Folio 的浏览器里打开即可下载，文件不经过服务器。无论怎么部署（HTTP、MCPHub、Docker …）都能用，不需要额外开端口。
+
+| 参数 | 类型 | 默认 | 说明 |
+|------|------|------|------|
+| `cmid` | int | — | 来自 `list_documents` 的 `cmid` |
+| `type` | string | `"resource"` | 来自 `list_documents` 的 `type` |
+
+这个模式没有 `download_dir` 参数；AI 硬传的话会直接报错，而不是被悄悄忽略。
+
+```jsonc
+{
+  "cmid": 47726,
+  "type": "resource",
+  "external_url": null,
+  "files": [
+    {
+      "filename": "LMCR2412 - Table 4 ... FORM.pdf",
+      "download_url": "https://ukmfoliov2.ukm.my/pluginfile.php/91861/mod_resource/content/1/...FORM.pdf?forcedownload=1"
+    }
+  ],
+  "note": "open download_url in a browser that is logged in to UKM Folio; ..."
+}
+```
+
+**`local` 模式**：把文件保存到运行服务器的那台机器上。只在服务器跑在你自己电脑上（本地 stdio）时使用。
+
+| 参数 | 类型 | 默认 | 说明 |
+|------|------|------|------|
+| `cmid` | int | — | 来自 `list_documents` 的 `cmid` |
+| `type` | string | `"resource"` | 来自 `list_documents` 的 `type` |
+| `download_dir` | string | 配置里的 `download_dir` | 保存目录的绝对路径，不存在会自动创建。传了就覆盖配置里的默认目录；没配置默认目录时**必填** |
+| `overwrite` | bool | `false` | 覆盖同名文件；否则自动加 ` (1)`、` (2)` … 后缀 |
+
+```jsonc
+{
+  "cmid": 47726,
+  "type": "resource",
+  "download_dir": "/Users/me/Downloads/UKMFolio",
+  "saved_count": 1,
+  "files": [
+    {
+      "filename": "LMCR2412 - Table 4 ... FORM.pdf",
+      "file_url": "https://ukmfoliov2.ukm.my/pluginfile.php/91861/...FORM.pdf",
+      "path": "/Users/me/Downloads/UKMFolio/LMCR2412 - Table 4 ... FORM.pdf",
+      "content_type": "application/pdf",
+      "size_bytes": 164485
+    }
+  ]
+}
+```
+
+- 下载前先检查 `download_dir`：没传也没配置默认目录、不是绝对路径、不是目录、没有写权限（需要新建时检查上级目录的写权限）都会直接报错。
+- 服务器给的文件名会被清理成单个安全的文件名（去掉 `/`、`..` 和控制字符），不会写到 `download_dir` 之外。
+- 每个文件先流式写入一个隐藏的 `.part` 文件，下载完整后才改名，失败不会留下残缺文件。单个文件上限 500 MB。
+- folder 里某个文件下载失败时，该条目带 `error`，其余文件照常保存。
+- 两种模式通用：`folder` 返回其中所有文件；`url` 只返回 `external_url`；`page` / `book` 没有文件（请用 `read_document`）。
+
+### 9. `list_modules`
 
 列出课程里**所有类型**的模块（不只是文档），用来发现某个活动的 `cmid` 或浏览课程结构。
 
@@ -468,7 +536,7 @@ claude mcp add ukmfolio -- /home/alanwine/PyVenv/bin/python -m ukmfolio_mcp \
 
 返回每个模块的 `cmid`、`name`、`type`、`url`、`section`、`course_id`。
 
-### 9. `list_images`
+### 10. `list_images`
 
 列出老师发过的所有图片，每张带一个 `image_url`，传给 `view_image` 即可查看。
 
@@ -499,7 +567,7 @@ claude mcp add ukmfolio -- /home/alanwine/PyVenv/bin/python -m ukmfolio_mcp \
 
 `source` 取值：`forum_post`、`section`、`label`、`page`、`book`、`resource`、`folder`，或其他在课程页显示描述的活动类型（如 `assign`）。非论坛来源带 `cmid` 和 `section`，而不是 `discussion_id`/`post_id`。主题图标、站点 logo、侧边栏 block 里的图片都会被过滤掉。
 
-### 10. `view_image`
+### 11. `view_image`
 
 取回一张图片，以 MCP 图片内容返回，让 AI 真正"看到"它（海报上的文字、二维码、时间表 …）。
 
@@ -521,7 +589,7 @@ claude mcp add ukmfolio -- /home/alanwine/PyVenv/bin/python -m ukmfolio_mcp \
 - 外站图片**不带** cookie 下载，并拒绝回环/内网地址。
 - 尺寸和大小都在限制内的 JPEG/PNG/GIF/WEBP 原样返回；过大的会缩放，其他格式（BMP、TIFF …）转成 JPEG（有透明通道则转 PNG）。不支持 SVG。
 
-### 11. `whoami`
+### 12. `whoami`
 
 诊断工具，无参数。
 
@@ -546,6 +614,7 @@ claude mcp add ukmfolio -- /home/alanwine/PyVenv/bin/python -m ukmfolio_mcp \
 - **「TTTN2423 最近有什么公告？」** → `list_announcements(course="TTTN2423", limit=5)`
 - **「把 TTTN2423 的 Course Proforma 读出来，总结课程评分占比。」** → `list_documents(course="TTTN2423")` 找到 cmid → `read_document(cmid, "resource")` → 基于提取的正文总结
 - **「这周哪门课的 PPT 更新了？讲了什么？」** → `list_documents` + `read_document`（folder/resource）
+- **「把 TTTN2423 的课件全部下载下来。」** → `list_documents(course="TTTN2423")` → 对匹配的每一项调用 `download_document(cmid, "folder")`
 - **「把这条公告的完整内容和后续回复给我。」** → `get_discussion(discussion_id)`
 - **「TTTC3213 老师发的欢迎海报写了什么？」** → `list_announcements(course="TTTC3213")` → 取该条的 `images[0].image_url` → `view_image(image_url)`
 - **「有没有老师发 WhatsApp/Telegram 群二维码？」** → `list_images()` → 对可疑的几张调用 `view_image`

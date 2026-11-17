@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import functools
+import inspect
 import json
 import sys
 
@@ -23,7 +24,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from . import __version__
 from .client import UKMFolioClient
-from .config import Config, load_config
+from .config import DEFAULT_DOWNLOAD_MODE, DOWNLOAD_MODES, Config, load_config
 
 INSTRUCTIONS = """\
 Access to UKM Folio (Universiti Kebangsaan Malaysia's Moodle LMS) for the
@@ -37,7 +38,9 @@ ISO-8601 strings in the configured timezone (default Asia/Kuala_Lumpur).
 
 Typical flow for reading a document: call `list_documents` to get a `cmid`
 and `type`, then call `read_document(cmid, type)` to download and extract its
-text.
+text. When the user wants the original file itself, call
+`download_document`; its description says whether it saves to disk or
+returns browser download links.
 
 To check whether assignments have been submitted/graded, use
 `get_submission_status` (this is separate from `list_deadlines`, which only
@@ -52,12 +55,26 @@ marker `[image: <alt> | <image_url>]`; files that are images carry
 course.\
 """
 
-mcp = MCPServer("ukmfolio", instructions=INSTRUCTIONS, version=__version__)
+class _Server(MCPServer):
+    async def call_tool(self, name, arguments, context=None):
+        # The SDK silently drops arguments a tool doesn't declare. In link mode
+        # a stray download_dir would make the AI believe the file was saved.
+        if (name == "download_document" and _download_mode == "link"
+                and "download_dir" in (arguments or {})):
+            raise ToolError(
+                "download_dir is not accepted: this server is in link download "
+                "mode and returns browser download links, it does not save "
+                "files. Call download_document without download_dir.")
+        return await super().call_tool(name, arguments, context)
+
+
+mcp = _Server("ukmfolio", instructions=INSTRUCTIONS, version=__version__)
 
 STREAMABLE_HTTP_PATH = "/mcp"
 
 _config: Config | None = None
 _client: UKMFolioClient | None = None
+_download_mode = DEFAULT_DOWNLOAD_MODE
 
 
 def get_client() -> UKMFolioClient:
@@ -73,6 +90,7 @@ def configure(config: Config) -> None:
     global _config, _client
     _config = config
     _client = None
+    register_download_tool(config.download_mode, config.download_dir)
 
 
 def tool(**kwargs):
@@ -229,6 +247,89 @@ def read_document(cmid: int, type: str = "resource",
                                              max_chars=max_chars)
 
 
+def _download_document_link(cmid: int, type: str = "resource") -> dict:
+    """Get download links for a document's original file(s).
+
+    Use this when the user wants the actual file (PDF, slides, zip, video …),
+    not just its text — read_document only extracts text. The links open in
+    the user's own browser and need them to be logged in to UKM Folio; pass
+    them on to the user unchanged.
+
+    Args:
+        cmid: The course-module id from list_documents.
+        type: The module type from list_documents. resource and folder have
+            files; url/page/book have none (url returns its external_url,
+            page/book text comes from read_document).
+
+    Returns per-file filename and download_url (is_image=true for images).
+    """
+    return get_client().get_download_links(cmid=cmid, module_type=type)
+
+
+def _download_document_local(cmid: int, type: str = "resource",
+                             download_dir: str | None = None,
+                             overwrite: bool = False) -> dict:
+    """Download a document's original file(s) and save them to a local folder.
+
+    Use this when the user wants the actual file (PDF, slides, zip, video …),
+    not just its text — read_document only extracts text.
+
+    Args:
+        cmid: The course-module id from list_documents.
+        type: The module type from list_documents. resource and folder have
+            files to save; url/page/book have none (url returns its
+            external_url, page/book text comes from read_document).
+        download_dir: Absolute path of the directory to save into on the
+            user's machine (e.g. "/Users/me/Downloads/UKMFolio/TTTN2423").
+            Created if missing. Fails if not absolute, not a directory, or
+            not writable. Whether it may be omitted is stated at the end of
+            this description.
+        overwrite: Replace files with the same name. Default False appends
+            " (1)", " (2)", … instead.
+
+    Returns download_dir, saved_count and per-file filename, file_url, path
+    (where it was saved), content_type and size_bytes — or error for a file
+    that failed (other files are still saved).
+    """
+    return get_client().download_document(cmid=cmid, module_type=type,
+                                          download_dir=download_dir,
+                                          overwrite=overwrite)
+
+
+_DOWNLOAD_TOOLS = {"link": _download_document_link,
+                   "local": _download_document_local}
+assert set(_DOWNLOAD_TOOLS) == set(DOWNLOAD_MODES)
+
+
+def register_download_tool(mode: str, default_dir: str | None = None) -> None:
+    """(Re)register ``download_document`` for the configured download mode.
+
+    The two modes take different arguments, so the AI only ever sees the
+    signature that matches how this server is deployed. In local mode the
+    description tells the AI whether a default download_dir is configured.
+    """
+    global _download_mode
+    try:
+        mcp.remove_tool("download_document")
+    except ToolError:
+        pass
+    _download_mode = mode
+    fn = _DOWNLOAD_TOOLS[mode]
+    description = None
+    if mode == "local":
+        if default_dir:
+            note = (f"download_dir is optional: when omitted, files are saved "
+                    f"to the configured default {default_dir}")
+        else:
+            note = ("download_dir is REQUIRED: no default is configured. Ask "
+                    "the user where to save if unsure.")
+        description = inspect.cleandoc(fn.__doc__) + "\n\n" + note
+    tool(name="download_document", description=description)(fn)
+
+
+register_download_tool(DEFAULT_DOWNLOAD_MODE)
+
+
 @tool()
 def list_modules(course: str | None = None) -> list[dict]:
     """List ALL course modules of any kind (assignments, forums, resources,
@@ -328,6 +429,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--config", help="Path to config.json.")
     parser.add_argument("--host", help="HTTP bind host (overrides config).")
     parser.add_argument("--port", type=int, help="HTTP bind port (overrides config).")
+    parser.add_argument("--download-mode", choices=DOWNLOAD_MODES,
+                        help="How download_document hands over files: 'link' "
+                             "(browser links) or 'local' (save to disk). "
+                             "Overrides config.")
     parser.add_argument("--check", action="store_true",
                         help="Test login + print course/deadline counts, then exit.")
     args = parser.parse_args(argv)
@@ -342,6 +447,8 @@ def main(argv: list[str] | None = None) -> int:
         config.host = args.host
     if args.port:
         config.port = args.port
+    if args.download_mode:
+        config.download_mode = args.download_mode
 
     configure(config)
 
