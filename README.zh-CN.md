@@ -46,7 +46,7 @@
 | `list_announcements` | 列出论坛公告/讨论，按时间倒序 |
 | `get_discussion` | 拉取某条讨论的完整帖子串（含正文 HTML 与纯文本） |
 | `list_documents` | 列出某课程的文档（resource/folder/url/page/book），给出 `cmid` 和 `type` |
-| `read_document` | 下载文档并**提取正文文字**（PDF/DOCX/PPTX/XLSX/TXT/HTML） |
+| `read_document` | 下载文档并**提取正文文字**（PDF/DOCX/PPTX/XLSX/TXT/HTML）；也能读作业的说明（页面上的「INFORMATION」块）及其附件 |
 | `download_document` | 获取文档的**原始文件**：浏览器下载链接（默认），或保存到本地目录 |
 | `list_modules` | 列出课程里所有类型的活动模块（用来发现 cmid / 看课程结构） |
 | `list_images` | 列出课程里老师发的所有图片（论坛帖、标签、章节说明、page、图片文件），每张带一个 `image_url` |
@@ -58,6 +58,7 @@
 - 大多数工具有一个可选的 `course` 过滤参数，可填 **课程 id**、**课程代码**（如 `TTTN2423`）或**课程名的任意子串**；不填则覆盖所有已选课程。
 - 时间字段同时返回 **unix 秒**（如 `deadline`）和 **ISO-8601 本地时间字符串**（如 `deadline_local`，默认马来西亚时区 `Asia/Kuala_Lumpur`）。
 - 读文档的标准流程：先 `list_documents` 拿到 `cmid` 和 `type`，再 `read_document(cmid, type)`。要原始文件则用 `download_document(cmid, type)`。
+- 读作业要求和作业附带的文件：用作业的 cmid（来自 `list_modules` / `get_submission_status`）调用 `read_document(cmid, "assign")`。其他活动（`"quiz"`、`"forum"` …）同理。
 - **图片以 URL 作为唯一标识。** 凡是出现图片的地方，结果里都有 `images` 列表（每项带 `image_url`），帖子正文在原位置插入 `[image: <alt> | <image_url>]` 标记，图片类文件带 `is_image: true`。把 URL 传给 `view_image` 即可看图。
 
 ---
@@ -289,6 +290,7 @@ claude mcp add ukmfolio -- /home/alanwine/PyVenv/bin/python -m ukmfolio_mcp \
 |------|------|------|------|
 | `course` | string? | 全部 | 课程过滤（id / 代码 / 名称子串），会遍历该课程下所有作业 |
 | `cmid` | int? | — | 按课程模块 id 查单个作业（来自 `list_deadlines` 里作业的 `item_url`，或 `list_modules`）。优先于 `course`。 |
+| `include_description` | bool? | 传 `cmid` 时 `true`，否则 `false` | 同时返回每个作业的 `description` 文字和 `attachments`（`[{filename, file_url}]`，有图片时还有 `images`）。不增加请求次数 |
 
 ```jsonc
 [
@@ -318,6 +320,7 @@ claude mcp add ukmfolio -- /home/alanwine/PyVenv/bin/python -m ukmfolio_mcp \
 
 - `submission_status` / `grading_status` / `time_remaining` 是 **Moodle 原始字符串**（如 `"No submissions have been made yet"`、`"Not graded"`、`"4 days 4 hours remaining"`）。
 - `submitted`、`graded`、`is_overdue` 是从原始字符串归一化出来的布尔值，方便筛选。当页面格式无法识别时它们为 `null`，此时 `status_found` 为 `false`。
+- 开启 `include_description` 时，`description` 是作业说明（站点标成「INFORMATION」的那块），`attachments` 是它下面的附件。要读附件正文请用 `read_document(cmid, "assign")`。
 - 作业列表来自 `core_courseformat_get_state`，所以包含课程里**所有**可见的作业模块（比 `list_deadlines` 更全，后者只列出有日历截止日期的项）。
 
 ### 4. `list_announcements`
@@ -434,8 +437,8 @@ claude mcp add ukmfolio -- /home/alanwine/PyVenv/bin/python -m ukmfolio_mcp \
 
 | 参数 | 类型 | 默认 | 说明 |
 |------|------|------|------|
-| `cmid` | int | — | 来自 `list_documents` 的 `cmid` |
-| `type` | string | `"resource"` | 来自 `list_documents` 的 `type` |
+| `cmid` | int | — | 来自 `list_documents` 的 `cmid`（或 `list_modules` 里活动的 cmid） |
+| `type` | string | `"resource"` | 来自 `list_documents` 的 `type`，或活动类型如 `"assign"`、`"quiz"`、`"forum"` |
 | `extract` | bool | `true` | 是否下载并提取文字；`false` 只返回文件链接 |
 | `max_chars` | int | `50000` | 每段提取文本的截断长度 |
 
@@ -461,7 +464,8 @@ claude mcp add ukmfolio -- /home/alanwine/PyVenv/bin/python -m ukmfolio_mcp \
 
 - `url` 模块：返回 `external_url`（外部链接），不下载。
 - `page` / `book` 模块：返回 `page_text`（站内页面正文）。
-- 无法识别的二进制类型：会下载但 `text` 为 `null`，并带一条 `note` 说明没有对应的文本提取器。
+- 活动（`assign`、`quiz`、`forum` …）：返回 `description`（活动说明，即站点显示的「INFORMATION」块），附件放在 `files` 里（含提取的正文）。嵌入的图片进 `images`，并在正文中标成 `[image: <alt> | <url>]`；网页链接保留为 `文字 (url)`。页面没有说明时 `description` 为 `null` 并带 `note`。不接受 `label`（标签没有独立页面）。
+- 没有提取器的二进制格式（`.pka`、`.zip`、视频、旧版 `.doc`/`.ppt`/`.xls` …）**不下载**：`text` 为 `null`，`note` 提示改用 `download_document`。其他无法识别的类型会下载但 `text` 为 `null`，并带一条 `note` 说明没有对应的文本提取器。
 - 图片文件（PNG/JPG/…）在这里**不下载**：条目带 `is_image: true` 和一条 `note`，把 `file_url` 传给 `view_image` 即可。
 - `page` / `book` 正文里嵌入的图片会额外返回 `images` 列表。
 
@@ -524,7 +528,7 @@ claude mcp add ukmfolio -- /home/alanwine/PyVenv/bin/python -m ukmfolio_mcp \
 - 服务器给的文件名会被清理成单个安全的文件名（去掉 `/`、`..` 和控制字符），不会写到 `download_dir` 之外。
 - 每个文件先流式写入一个隐藏的 `.part` 文件，下载完整后才改名，失败不会留下残缺文件。单个文件上限 500 MB。
 - folder 里某个文件下载失败时，该条目带 `error`，其余文件照常保存。
-- 两种模式通用：`folder` 返回其中所有文件；`url` 只返回 `external_url`；`page` / `book` 没有文件（请用 `read_document`）。
+- 两种模式通用：`folder` 返回其中所有文件；`url` 只返回 `external_url`；`page` / `book` 没有文件（请用 `read_document`）；`assign` 等活动类型返回其说明下的附件。
 
 ### 9. `list_modules`
 
@@ -710,6 +714,7 @@ UKMFolioMCP/
 - **认证**：UKM Folio 用的是 SAML SSO（SimpleSAMLphp IdP），**不是** Moodle 的 Web Service token。UKMFolio v2 的 `/login/index.php` 显示的是本地登录表单，因此改从 `/login/?saml=on` 发起 SAML。登录拿到 `session` + `sesskey` 后缓存复用；当 Moodle 报会话过期错误时自动重新登录并重试。
 - **截止日期**：调 `core_calendar_get_action_events_by_courses`，并对同一活动的多个日历事件去重，每个活动只保留最权威的一条。
 - **提交状态**：作业的 `mod_assign_*` Web Service 函数在本站被禁用，所以抓取每个作业页面（`/mod/assign/view.php?id=<cmid>`）的"Submission status"表格。作业列表用 `core_courseformat_get_state` 枚举，原始状态字符串再归一化成 `submitted` / `graded` / `is_overdue` 布尔值。
+- **活动说明**：`mod_assign_get_assignments`、`core_course_get_course_module`、`core_course_get_contents` 都被禁用（`servicenotavailable`），所以从 `/mod/<type>/view.php` 的 `#intro` 块（`div.activity-description`）读取活动说明。这是 Moodle 标准结构，lambda2 主题只是把它标成「INFORMATION」。附件是其中 `pluginfile.php/<ctx>/mod_<type>/introattachment/…`（以及 `…/intro/…`）的链接。
 - **公告/论坛**：站点关闭了列表级论坛接口，所以先抓课程页/论坛页发现讨论，再用 `mod_forum_get_discussion_posts` 拉根帖内容。
 - **文档**：用 `core_courseformat_get_state` 枚举模块、按 URL 判断类型。`resource` 会 303 跳到 `pluginfile.php` 的真实文件；`folder` 页面里每个文件一个链接。文本提取：`pypdf`（PDF）、`python-docx`（DOCX）、`python-pptx`（PPTX）、`openpyxl`（XLSX），外加纯文本和 HTML。单文件 25MB 上限，提取文本按 `max_chars` 截断（默认 5 万字符）。
 - **图片**：论坛图片来自每个帖子的 `message` HTML 以及 `attachments` / `messageinlinefiles`。课程主页的章节是懒加载的，HTML 不完整，所以标签和活动卡片通过 `core_course_get_module` 逐个渲染；章节说明从 `course/section.php` 读取（只读 `hassummary` 为真的章节）；page/book/resource/folder 走文档解析流程。`view_image` 返回 MCP `ImageContent` 且不输出结构化结果，避免 base64 重复一份。

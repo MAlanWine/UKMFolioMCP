@@ -46,6 +46,14 @@ To check whether assignments have been submitted/graded, use
 `get_submission_status` (this is separate from `list_deadlines`, which only
 reports due dates).
 
+An assignment's instructions live in its description (the "INFORMATION"
+block on its page), often with the task documents attached to it. To read
+them, call `read_document(cmid, type="assign")` with the assignment's cmid
+(from `list_modules`, `get_submission_status` or a deadline's item_url): it
+returns `description` plus the attached `files` with their extracted text.
+The same works for other activities (type "quiz", "forum", ...).
+`download_document` with type "assign" saves the attached files.
+
 Teachers often post the actual content of an announcement as an image (a
 poster, schedule, or QR code). Wherever an image appears, results include an
 `images` list (each with an `image_url`) and post text contains an inline
@@ -148,7 +156,8 @@ def list_deadlines(course: str | None = None,
 
 @tool()
 def get_submission_status(course: str | None = None,
-                          cmid: int | None = None) -> list[dict]:
+                          cmid: int | None = None,
+                          include_description: bool | None = None) -> list[dict]:
     """Check assignment submission status: submitted? graded? overdue?
 
     UKM Folio disables the assignment web-service APIs, so this scrapes each
@@ -160,13 +169,19 @@ def get_submission_status(course: str | None = None,
         cmid: Check a single assignment by its course-module id (the id in an
             assignment's item_url from list_deadlines, or from list_modules).
             Takes precedence over `course`.
+        include_description: Also return each assignment's description
+            (`description` text, `attachments` [{filename, file_url}], and
+            `images` when present). Defaults to True with `cmid`, False for
+            course scans. No extra requests; to read the attached files' text
+            use read_document(cmid, type="assign").
 
     Each item includes name, submission_status (raw) + submitted (bool),
     grading_status (raw) + graded (bool), time_remaining + is_overdue, grade,
     last_modified, item_url, and course info. submitted/graded/is_overdue are
     null when the page format is unrecognized (status_found=false).
     """
-    return get_client().get_submission_status(course=course, cmid=cmid)
+    return get_client().get_submission_status(
+        course=course, cmid=cmid, include_description=include_description)
 
 
 @tool()
@@ -228,19 +243,26 @@ def read_document(cmid: int, type: str = "resource",
                   max_chars: int = 50000) -> dict:
     """Download a document and extract its text content.
 
+    Also reads an assignment's (or any other activity's) description — the
+    "INFORMATION" block on its page — and the files attached to it.
+
     Args:
-        cmid: The course-module id from list_documents.
-        type: The module type from list_documents (resource/folder/url/page/
-            book). Determines how the document is resolved.
+        cmid: The course-module id from list_documents (or, for activities,
+            from list_modules / get_submission_status).
+        type: The module type: resource/folder/url/page/book from
+            list_documents, or an activity type such as "assign", "quiz" or
+            "forum" from list_modules. Determines how it is resolved.
         extract: When True (default), download files and extract text from
             PDF/DOCX/PPTX/XLSX/TXT/HTML. When False, return file URLs only.
         max_chars: Truncate each extracted text block to this length.
 
     Returns the resolved files (filename, file_url, content_type, size_bytes,
-    extracted text), plus external_url for url modules and page_text for
-    page/book modules. text_truncated/page_text_truncated flag truncation.
-    Image files are not downloaded here: they carry is_image=true — pass their
-    file_url to view_image. Page/book bodies list embedded images in `images`.
+    extracted text), plus external_url for url modules, page_text for
+    page/book modules, and description for activities (with their attached
+    files in `files`). text_truncated/page_text_truncated/
+    description_truncated flag truncation. Image files are not downloaded
+    here: they carry is_image=true — pass their file_url to view_image.
+    Page/book bodies and descriptions list embedded images in `images`.
     """
     return get_client().get_document_content(cmid=cmid, module_type=type,
                                              extract=extract,
@@ -256,10 +278,12 @@ def _download_document_link(cmid: int, type: str = "resource") -> dict:
     them on to the user unchanged.
 
     Args:
-        cmid: The course-module id from list_documents.
+        cmid: The course-module id from list_documents (or an activity's
+            cmid from list_modules).
         type: The module type from list_documents. resource and folder have
             files; url/page/book have none (url returns its external_url,
-            page/book text comes from read_document).
+            page/book text comes from read_document). For an activity such as
+            "assign", the files attached to its description.
 
     Returns per-file filename and download_url (is_image=true for images).
     """
@@ -275,10 +299,13 @@ def _download_document_local(cmid: int, type: str = "resource",
     not just its text — read_document only extracts text.
 
     Args:
-        cmid: The course-module id from list_documents.
+        cmid: The course-module id from list_documents (or an activity's
+            cmid from list_modules).
         type: The module type from list_documents. resource and folder have
             files to save; url/page/book have none (url returns its
-            external_url, page/book text comes from read_document).
+            external_url, page/book text comes from read_document). For an
+            activity such as "assign", saves the files attached to its
+            description.
         download_dir: Absolute path of the directory to save into on the
             user's machine (e.g. "/Users/me/Downloads/UKMFolio/TTTN2423").
             Created if missing. Fails if not absolute, not a directory, or

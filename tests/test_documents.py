@@ -191,3 +191,124 @@ def test_folder_ignores_site_logos_and_block_images():
         "filename": "Example 1.pdf",
         "file_url": f"{BASE}/pluginfile.php/91888/mod_folder/content/0/"
                     "Example%201.pdf?forcedownload=1"}]
+
+
+# --- activity descriptions (assignment "INFORMATION" block) -----------------
+
+# Trimmed from a live UKMFolio v2 /mod/assign/view.php page.
+_ASSIGN_HTML = f"""
+<html><body><div role="main">
+<h2>Submission Dr Zhang (Monday, 11-1 pm, BK5, 3IntIT) Set 7</h2>
+<div class="activity-description" id="intro">
+ <div class="box py-3 generalbox boxaligncenter">
+  <div class="no-overflow">
+   <p dir="ltr">This is for Dr Zhang's tutorial group only</p>
+   <p dir="ltr">8.3.5 Lab - Use a Port Scanner<br>
+    10.2.10 Lab - Data Security Challenges (<a class="autolink"
+    href="https://arkib.example/mod/page/view.php?id=1" title="Group Task">Group Task</a>)
+    -Poster <strong>submit as PDF</strong></p>
+   <p dir="ltr">Deadline <a class="autolink" title="Submission">submission</a>: 26/10/2026</p>
+   <p><img src="{BASE}/pluginfile.php/97847/mod_assign/intro/poster.png" alt="Poster"></p>
+  </div>
+  <div id="assign_files_tree6b0fc1838d03d1"><ul>
+   <li><div><div class="fileuploadsubmission">
+    <img alt="a.docx" class="icon" src="{BASE}/theme/image.php/lambda2/core/1/f/document">
+    <a href="{BASE}/pluginfile.php/97847/mod_assign/introattachment/0/8.3.5%20Lab%20%282%29.docx?forcedownload=1">8.3.5 Lab (2).docx</a>
+   </div><div class="fileuploadsubmissiontime">19 October 2026, 8:47 AM</div></div></li>
+   <li><div><div class="fileuploadsubmission">
+    <a href="{BASE}/pluginfile.php/97847/mod_assign/introattachment/0/Checks%20%281%29.pka?forcedownload=1">Checks (1).pka</a>
+   </div></div></li>
+  </ul></div>
+ </div>
+</div>
+<table class="generaltable submissionsummarytable">
+ <tr><th>Submission status</th><td>Submitted for grading</td></tr>
+ <tr><th>Grading status</th><td>Not graded</td></tr>
+</table>
+<a href="{BASE}/pluginfile.php/5/assignsubmission_file/submission_files/9/mine.pdf">mine.pdf</a>
+</div></body></html>
+"""
+
+
+def test_parse_intro_text_files_and_images():
+    intro = documents.parse_intro(_ASSIGN_HTML, BASE)
+    assert intro["found"] is True
+    assert intro["text"].splitlines() == [
+        "This is for Dr Zhang's tutorial group only",
+        "8.3.5 Lab - Use a Port Scanner",
+        "10.2.10 Lab - Data Security Challenges (Group Task "
+        "(https://arkib.example/mod/page/view.php?id=1)) -Poster submit as PDF",
+        "Deadline submission: 26/10/2026",
+        f"[image: Poster | {BASE}/pluginfile.php/97847/mod_assign/intro/poster.png]",
+    ]
+    # Attachments only — not the student's own submission, not file icons.
+    assert intro["files"] == [
+        {"filename": "8.3.5 Lab (2).docx",
+         "file_url": f"{BASE}/pluginfile.php/97847/mod_assign/introattachment/0/"
+                     "8.3.5%20Lab%20%282%29.docx?forcedownload=1"},
+        {"filename": "Checks (1).pka",
+         "file_url": f"{BASE}/pluginfile.php/97847/mod_assign/introattachment/0/"
+                     "Checks%20%281%29.pka?forcedownload=1"},
+    ]
+    assert [i["filename"] for i in intro["images"]] == ["poster.png"]
+
+
+def test_parse_intro_missing():
+    intro = documents.parse_intro("<div role='main'><p>hi</p></div>", BASE)
+    assert intro == {"found": False, "text": None, "images": [], "files": []}
+
+
+def test_resolve_files_assign_reads_description():
+    out = documents.resolve_files(_Session(_Resp(_ASSIGN_HTML)), BASE, 53161, "assign")
+    assert out["description_found"] is True
+    assert out["description"].startswith("This is for Dr Zhang's")
+    assert [f["filename"] for f in out["files"]] == ["8.3.5 Lab (2).docx", "Checks (1).pka"]
+
+
+@pytest.mark.parametrize("bad", ["../admin", "assign/../x", "", "label"])
+def test_resolve_files_rejects_bad_or_label_type(bad):
+    with pytest.raises(ValueError):
+        documents.resolve_files(_Session(_Resp("")), BASE, 1, bad)
+
+
+def test_assignment_status_includes_description_on_request():
+    from ukmfolio_mcp import moodle
+
+    plain = moodle._parse_assignment_status(_ASSIGN_HTML, BASE, 53161)
+    assert plain["submitted"] is True and "description" not in plain
+
+    full = moodle._parse_assignment_status(_ASSIGN_HTML, BASE, 53161,
+                                           include_description=True)
+    assert full["submitted"] is True and full["graded"] is False
+    assert full["description"].startswith("This is for Dr Zhang's")
+    assert [a["filename"] for a in full["attachments"]] == [
+        "8.3.5 Lab (2).docx", "Checks (1).pka"]
+
+
+@pytest.mark.parametrize("name, expected", [
+    ("10.1.13 Packet Tracer (1).pka", True), ("labs.ZIP", True),
+    ("notes.pdf", False), ("slides.pptx", False), ("README", False)])
+def test_has_no_extractor(name, expected):
+    assert documents.has_no_extractor(name) is expected
+
+
+@pytest.mark.parametrize("page, expected", [
+    # body class, as on the live page
+    ('<body id="page-mod-assign-view" class="path-mod-assign course-3476 '
+     'context-97847 cmid-53161 cm-type-assign"></body>', 3476),
+    # M.cfg fallback when the body class is missing
+    ('<body></body><script>M.cfg = {"wwwroot":"x","courseId":3476};</script>', 3476),
+    # site front page is not a course
+    ('<body class="course-1"></body>', None),
+    ("<body></body>", None),
+])
+def test_assignment_status_course_id(page, expected):
+    from ukmfolio_mcp import moodle
+
+    assert moodle._parse_assignment_status(page, BASE, 53161)["course_id"] == expected
+
+
+def test_assignment_status_course_id_from_fixture_without_class():
+    from ukmfolio_mcp import moodle
+
+    assert moodle._parse_assignment_status(_ASSIGN_HTML, BASE, 53161)["course_id"] is None

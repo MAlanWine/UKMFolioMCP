@@ -177,19 +177,25 @@ class UKMFolioClient:
     # --- assignment submission status ---------------------------------------
 
     def get_submission_status(self, course_id=None, course=None,
-                              cmid=None) -> list[dict]:
+                              cmid=None,
+                              include_description: bool | None = None) -> list[dict]:
         """Submission status per assignment.
 
         With ``cmid`` set, checks just that one assignment. Otherwise
         enumerates every assignment module in the resolved course(s) and
-        scrapes each one's status page.
+        scrapes each one's status page. ``include_description`` adds each
+        assignment's description text and attached files; it defaults to on
+        for a single ``cmid`` and off for course scans (they get large).
         """
+        if include_description is None:
+            include_description = cmid is not None
         if cmid is not None:
             st = self._call(
                 lambda s, k: moodle.get_assignment_status(
-                    s, self.base_url, int(cmid)))
+                    s, self.base_url, int(cmid),
+                    include_description=include_description))
             cmap = self._course_map()
-            self._enrich(st, cmap)  # course_id is unknown here -> blanks; ok
+            self._enrich(st, cmap)  # course_id is parsed from the page
             return [st]
 
         cmap = self._course_map()
@@ -203,7 +209,8 @@ class UKMFolioClient:
             for m in mods:
                 st = self._call(
                     lambda s, k, cm=m["cmid"]: moodle.get_assignment_status(
-                        s, self.base_url, cm))
+                        s, self.base_url, cm,
+                        include_description=include_description))
                 st["name"] = m.get("name") or st.get("name")  # state name is authoritative
                 st["section"] = m.get("section", "")
                 st["course_id"] = cid
@@ -260,6 +267,16 @@ class UKMFolioClient:
             text = resolved["page_text"]
             result["page_text"], result["page_text_truncated"] = _truncate(
                 text, max_chars)
+        if "description_found" in resolved:
+            text = resolved.get("description")
+            if text is not None:
+                result["description"], result["description_truncated"] = \
+                    _truncate(text, max_chars)
+            else:
+                result["description"] = None
+            if not resolved["description_found"]:
+                result["note"] = ("this activity's page has no description "
+                                  "block")
 
         for f in resolved["files"]:
             entry = {"filename": f["filename"], "file_url": f["file_url"]}
@@ -268,7 +285,11 @@ class UKMFolioClient:
                 entry["note"] = _VIEW_IMAGE_NOTE
                 result["files"].append(entry)
                 continue
-            if extract:
+            if extract and documents.has_no_extractor(f["filename"]):
+                entry["text"] = None
+                entry["note"] = ("no text extractor for this file type; not "
+                                 "downloaded — use download_document for the file")
+            elif extract:
                 try:
                     filename, ct, data = self._call(
                         lambda s, k, url=f["file_url"]:
@@ -314,6 +335,9 @@ class UKMFolioClient:
                               "read_document to get its text")
         elif resolved["type"] == "url":
             result["note"] = "url module is an external link; nothing to download"
+        elif not resolved["files"] and "description_found" in resolved:
+            result["note"] = ("no files attached to this activity's description "
+                              "— use read_document for its text")
         elif not resolved["files"]:
             result["note"] = "no downloadable files found"
         return result, resolved["files"]

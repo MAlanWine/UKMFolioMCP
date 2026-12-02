@@ -10,6 +10,12 @@ type (verified live against UKMFolio):
   - url:      external link (no download).
   - page:     in-Moodle HTML content (extract page text).
   - book:     multi-chapter HTML (extract text of all chapters).
+  - any other activity (assign, quiz, forum, ...): its description — the
+              ``#intro`` block at the top of ``/mod/<type>/view.php``, which
+              the lambda2 theme labels "INFORMATION" — plus the files attached
+              to it (``mod_<type>/introattachment`` / ``mod_<type>/intro``).
+              UKMFolio disables ``mod_assign_get_assignments`` and friends, so
+              the view page is the only source.
 
 Text extraction supports PDF, DOCX, PPTX, XLSX, plain text and HTML. Unknown
 binary types are downloaded but returned without extracted text.
@@ -30,11 +36,21 @@ from pathlib import Path
 from urllib.parse import parse_qsl, unquote, urlencode, urlparse
 
 import requests
+from bs4 import BeautifulSoup
 
 from . import images as images_mod
 from .moodle import SessionExpired
 
 _PLUGINFILE_RE = re.compile(r"https?://[^\s\"'<>\\]*?/pluginfile\.php/[^\s\"'<>\\]*")
+# Files belonging to an activity's description: attachments listed under it
+# (introattachment) and files linked from inside its text (intro).
+_INTRO_FILE_RE = re.compile(r"/pluginfile\.php/\d+/mod_[a-z0-9]+/(?:introattachment|intro)/")
+_MODULE_TYPE_OK_RE = re.compile(r"^[a-z0-9]+$")
+# Module types resolve_files handles specially; every other activity type is
+# read from its view page's description block.
+_FILE_MODULE_TYPES = {"resource", "folder", "url", "page", "book"}
+_BLOCK_TAGS = ["p", "div", "li", "ul", "ol", "table", "tr", "blockquote",
+               "pre", "section", "h1", "h2", "h3", "h4", "h5", "h6"]
 _MAX_BYTES = 25 * 1024 * 1024  # 25 MB safety cap per file
 _MAX_SAVE_BYTES = 500 * 1024 * 1024  # 500 MB cap per file saved to disk
 _UNSAFE_CHARS_RE = re.compile(r'[\x00-\x1f<>:"/\\|?*]')
@@ -71,17 +87,119 @@ def _check_login_redirect(resp: requests.Response) -> None:
         raise SessionExpired("notloggedin", "redirected to login page")
 
 
+def _intro_element(soup):
+    return soup.find(id="intro") or soup.select_one(".activity-description")
+
+
+def _intro_text(el, base_url: str) -> str:
+    """Readable text of a description block, keeping line structure.
+
+    Content images become ``[image: <alt> | <url>]`` markers and web links
+    keep their target as ``text (url)``.
+    """
+    from urllib.parse import urljoin
+
+    # Newlines in the HTML source are just whitespace; real breaks come from
+    # <br> and block elements below.
+    for s in el.find_all(string=True):
+        if s.find_parent("pre") is None:
+            s.replace_with(re.sub(r"\s+", " ", str(s)))
+    for img in el.find_all("img"):
+        url = urljoin(base_url + "/", (img.get("src") or "").strip())
+        if not images_mod._is_content_image(url):
+            img.decompose()
+            continue
+        alt = (img.get("alt") or "").strip()
+        img.replace_with(f" [image: {alt} | {url}] " if alt else f" [image: {url}] ")
+    for a in el.find_all("a", href=True):
+        href = a["href"].strip()
+        if (href.startswith(("http://", "https://"))
+                and "pluginfile.php" not in href
+                and href != a.get_text(" ", strip=True)):
+            a.append(f" ({href})")
+    for br in el.find_all("br"):
+        br.replace_with("\n")
+    for tag in el.find_all(_BLOCK_TAGS):
+        tag.insert_before("\n")
+        tag.insert_after("\n")
+    lines = (re.sub(r"[ \t ]+", " ", line).strip()
+             for line in el.get_text("").splitlines())
+    return "\n".join(line for line in lines if line)
+
+
+def parse_intro(html: str, base_url: str) -> dict:
+    """Parse an activity view page's description block (``#intro``).
+
+    Returns ``{"found": bool, "text": str|None, "images": [...],
+    "files": [{"filename", "file_url"}...]}``. ``files`` are the attachments
+    shown under the description plus files linked from its text; ``text``
+    excludes the attachment list.
+    """
+    base_url = base_url.rstrip("/")
+    out = {"found": False, "text": None, "images": [], "files": []}
+    intro = _intro_element(BeautifulSoup(html or "", "lxml"))
+    if intro is None:
+        return out
+    out["found"] = True
+    out["images"] = images_mod.extract_images(str(intro), base_url)
+
+    seen: set[str] = set()
+    for a in intro.find_all("a", href=True):
+        href = a["href"].strip()
+        if not _INTRO_FILE_RE.search(href):
+            continue
+        key = href.split("?", 1)[0]
+        if key in seen:
+            continue
+        seen.add(key)
+        out["files"].append({"filename": _filename_from_url(href), "file_url": href})
+
+    # The attachment tree (assign: div#assign_files_tree…) is listed in
+    # ``files``; keep it out of the text.
+    for tree in intro.find_all(id=re.compile(r"^\w+_files_tree")):
+        tree.decompose()
+    for sub in intro.select(".fileuploadsubmission, .fileuploadsubmissiontime"):
+        sub.decompose()
+    out["text"] = _intro_text(intro, base_url) or None
+    return out
+
+
 def resolve_files(session, base_url, cmid: int, module_type: str) -> dict:
     """Resolve a course-module cmid to its downloadable file URLs / page text.
 
     Returns a dict:
       {"type": <module_type>, "files": [{"filename","file_url"}...],
        "external_url": <str|None>, "page_text": <str|None>,
-       "images": [...]}   # images embedded in page/book bodies
+       "images": [...],     # images embedded in page/book/description bodies
+       "description": <str|None>}  # other activities: their description text
+
+    For activity types other than resource/folder/url/page/book (assign,
+    quiz, forum, ...), ``description`` and ``files`` come from the view page's
+    description block (see ``parse_intro``); ``description_found`` says
+    whether the page had one.
     """
     base_url = base_url.rstrip("/")
+    module_type = (module_type or "").strip().lower()
+    if not _MODULE_TYPE_OK_RE.match(module_type):
+        raise ValueError(f"invalid module type: {module_type!r}")
+    if module_type == "label":
+        raise ValueError(
+            "labels have no page of their own to read; their images are "
+            "listed by list_images")
     result = {"type": module_type, "files": [], "external_url": None,
               "page_text": None, "images": []}
+
+    if module_type not in _FILE_MODULE_TYPES:
+        r = session.get(f"{base_url}/mod/{module_type}/view.php",
+                        params={"id": cmid}, timeout=30)
+        r.raise_for_status()
+        _check_login_redirect(r)
+        intro = parse_intro(r.text, base_url)
+        result["description"] = intro["text"]
+        result["description_found"] = intro["found"]
+        result["images"] = intro["images"]
+        result["files"] = intro["files"]
+        return result
 
     if module_type == "resource":
         r = session.get(f"{base_url}/mod/resource/view.php",
@@ -295,6 +413,21 @@ def save_file(session, file_url: str, directory: Path,
 
 def _ext(filename: str) -> str:
     return filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+
+
+# Binary formats extract_text cannot read; read_document does not download
+# them (Packet Tracer labs, archives and media can run to tens of MB).
+NO_TEXT_EXTS = {
+    "pka", "pkt", "zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz",
+    "mp4", "mov", "avi", "mkv", "webm", "wmv", "mp3", "wav", "m4a", "aac",
+    "exe", "msi", "dmg", "iso", "apk", "jar", "ova", "ovf", "vmdk", "vdi",
+    "doc", "ppt", "xls",
+}
+
+
+def has_no_extractor(filename: str) -> bool:
+    """True when ``filename``'s extension is a format we cannot extract."""
+    return _ext(filename or "") in NO_TEXT_EXTS
 
 
 def extract_text(filename: str, content_type: str, data: bytes) -> str | None:

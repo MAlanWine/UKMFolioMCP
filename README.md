@@ -46,7 +46,7 @@ The server exposes 12 tools:
 | `list_announcements` | List forum announcements/discussions, newest first |
 | `get_discussion` | Fetch the full post thread of one discussion (body HTML + plain text) |
 | `list_documents` | List a course's documents (resource/folder/url/page/book), giving each `cmid` and `type` |
-| `read_document` | Download a document and **extract its body text** (PDF/DOCX/PPTX/XLSX/TXT/HTML) |
+| `read_document` | Download a document and **extract its body text** (PDF/DOCX/PPTX/XLSX/TXT/HTML); also reads an assignment's description (the "INFORMATION" block) and its attached files |
 | `download_document` | Get a document's **original file(s)**: browser download links (default), or save to a local folder |
 | `list_modules` | List every kind of activity module in a course (to discover a cmid / inspect course structure) |
 | `list_images` | List every image teachers posted in a course (forum posts, labels, sections, pages, image files), each with an `image_url` |
@@ -58,6 +58,7 @@ The server exposes 12 tools:
 - Most tools take an optional `course` filter, which accepts a **course id**, a **course code** (e.g. `TTTN2423`), or **any substring of the course name**. If omitted, the tool covers all enrolled courses.
 - Time fields are returned in two forms: **unix seconds** (e.g. `deadline`) and an **ISO-8601 local-time string** (e.g. `deadline_local`, defaulting to Malaysia time `Asia/Kuala_Lumpur`).
 - The standard document-reading flow: call `list_documents` first to obtain `cmid` and `type`, then `read_document(cmid, type)`. For the original file use `download_document(cmid, type)`.
+- An assignment's instructions and task files: `read_document(cmid, "assign")` with the assignment's cmid (from `list_modules` / `get_submission_status`). The same works for other activities (`"quiz"`, `"forum"`, …).
 - **Images are identified by their URL.** Wherever an image appears, results carry an `images` list (each entry has an `image_url`), post text marks its position inline as `[image: <alt> | <image_url>]`, and files that are images get `is_image: true`. Pass the URL to `view_image` to see it.
 
 ---
@@ -289,6 +290,7 @@ Check whether assignments have been submitted, graded, or are overdue. UKM Folio
 |------|------|------|------|
 | `course` | string? | all | Course filter (id, code, or name substring) — scans every assignment in the matched course(s) |
 | `cmid` | int? | — | Check a single assignment by its course-module id (the id in an assignment's `item_url` from `list_deadlines`, or from `list_modules`). Takes precedence over `course`. |
+| `include_description` | bool? | `true` with `cmid`, else `false` | Also return each assignment's `description` text and `attachments` (`[{filename, file_url}]`, plus `images` when present). Costs no extra requests |
 
 ```jsonc
 [
@@ -318,6 +320,7 @@ Field notes:
 
 - `submission_status` / `grading_status` / `time_remaining` are the **raw Moodle strings** (e.g. `"No submissions have been made yet"`, `"Not graded"`, `"4 days 4 hours remaining"`).
 - `submitted`, `graded`, `is_overdue` are normalized booleans derived from those strings for easy filtering. They are `null` when the page format is unrecognized — in which case `status_found` is `false`.
+- With `include_description`, `description` is the assignment's instructions (the block the site labels "INFORMATION") and `attachments` the files under it. To read those files' text, use `read_document(cmid, "assign")`.
 - The assignment list comes from `core_courseformat_get_state`, so it includes **every** assignment module visible in the course (more complete than `list_deadlines`, which only shows items with a calendar deadline).
 
 ### 4. `list_announcements`
@@ -434,8 +437,8 @@ Download a document and extract its text.
 
 | Parameter | Type | Default | Description |
 |------|------|------|------|
-| `cmid` | int | — | From `list_documents`' `cmid` |
-| `type` | string | `"resource"` | From `list_documents`' `type` |
+| `cmid` | int | — | From `list_documents`' `cmid` (or an activity's cmid from `list_modules`) |
+| `type` | string | `"resource"` | From `list_documents`' `type`, or an activity type such as `"assign"`, `"quiz"`, `"forum"` |
 | `extract` | bool | `true` | Whether to download and extract text; `false` returns file links only |
 | `max_chars` | int | `50000` | Truncation length for each extracted text block |
 
@@ -461,7 +464,8 @@ Return differences by `type`:
 
 - `url` module: returns `external_url` (the external link); nothing is downloaded.
 - `page` / `book` module: returns `page_text` (the in-site page body).
-- Unrecognized binary types: downloaded but `text` is `null`, with a `note` explaining there is no matching text extractor.
+- Activities (`assign`, `quiz`, `forum`, …): returns `description` — the activity's description, which the site shows as the "INFORMATION" block — and the files attached to it in `files` (with extracted text). Embedded images go to `images` and are marked inline as `[image: <alt> | <url>]`; web links keep their target as `text (url)`. If the page has no description, `description` is `null` and a `note` says so. `label` is not accepted (labels have no page).
+- Binary formats with no extractor (`.pka`, `.zip`, video, legacy `.doc`/`.ppt`/`.xls`, …) are **not downloaded**: `text` is `null` and a `note` points to `download_document`. Other unrecognized types are downloaded but `text` is `null`, with a `note` explaining there is no matching text extractor.
 - Image files (PNG/JPG/…) are **not** downloaded here: the entry gets `is_image: true` and a `note` — pass its `file_url` to `view_image`.
 - `page` / `book` bodies that embed images also return an `images` list.
 
@@ -524,7 +528,7 @@ There is no `download_dir` in this mode; if the AI passes one anyway, the call f
 - Filenames from the server are reduced to a single safe name (no `/`, `..` or control characters), so nothing can be written outside `download_dir`.
 - Each file streams into a hidden `.part` file that is renamed into place only when complete — a failed download leaves nothing behind. Cap: 500 MB per file.
 - If one file of a folder fails, it gets an `error` and the rest are still saved.
-- Both modes: `folder` returns every file in it; `url` returns only `external_url`; `page` / `book` have no file (use `read_document`).
+- Both modes: `folder` returns every file in it; `url` returns only `external_url`; `page` / `book` have no file (use `read_document`); an activity type such as `assign` returns the files attached to its description.
 
 ### 9. `list_modules`
 
@@ -710,6 +714,7 @@ Key technical points:
 - **Authentication**: UKM Folio uses SAML SSO (a SimpleSAMLphp IdP), **not** Moodle Web Service tokens. On UKMFolio v2, `/login/index.php` shows a local login form, so SAML is started from `/login/?saml=on` instead. After login yields a `session` + `sesskey`, they are cached and reused; when Moodle reports a session-expiry error, the client re-logins and retries automatically.
 - **Deadlines**: calls `core_calendar_get_action_events_by_courses` and deduplicates the multiple calendar events of one activity, keeping only the single most authoritative one per activity.
 - **Submission status**: the `mod_assign_*` web-service functions are disabled here, so each assignment's view page (`/mod/assign/view.php?id=<cmid>`) is scraped for its "Submission status" summary table. Assignments are enumerated from `core_courseformat_get_state`, and the raw status strings are normalized into `submitted` / `graded` / `is_overdue` booleans.
+- **Activity descriptions**: `mod_assign_get_assignments`, `core_course_get_course_module` and `core_course_get_contents` are all disabled (`servicenotavailable`), so an activity's description is read from the `#intro` block (`div.activity-description`) of `/mod/<type>/view.php`. That block is standard Moodle; the lambda2 theme just labels it "INFORMATION". Its files are the `pluginfile.php/<ctx>/mod_<type>/introattachment/…` (and `…/intro/…`) links inside it.
 - **Announcements/forums**: the site disables list-level forum APIs, so it first scrapes the course/forum pages to discover discussions, then uses `mod_forum_get_discussion_posts` to pull the root post content.
 - **Documents**: uses `core_courseformat_get_state` to enumerate modules and infers type from the URL. A `resource` 303-redirects to the real file on `pluginfile.php`; a `folder` page has one link per file. Text extraction: `pypdf` (PDF), `python-docx` (DOCX), `python-pptx` (PPTX), `openpyxl` (XLSX), plus plain text and HTML. There is a 25 MB per-file cap, and extracted text is truncated by `max_chars` (default 50,000 characters).
 - **Images**: forum images come from each post's `message` HTML plus its `attachments` / `messageinlinefiles`. The course page lazy-loads its sections, so its HTML is incomplete; labels and activity cards are rendered one by one via `core_course_get_module`, section summaries are read from `course/section.php` (only for sections with `hassummary`), and page/book/resource/folder modules go through document resolution. `view_image` returns MCP `ImageContent` with no structured output, so the base64 is not duplicated.

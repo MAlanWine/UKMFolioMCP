@@ -407,8 +407,32 @@ def _norm_graded(raw: str | None) -> bool | None:
     return None
 
 
-def _parse_assignment_status(html: str, base_url: str, cmid: int) -> dict:
-    """Parse the submission-status summary table on an assign view page."""
+_BODY_COURSE_CLASS_RE = re.compile(r"^course-(\d+)$")
+_MCFG_COURSE_ID_RE = re.compile(r'"courseId"\s*:\s*(\d+)')
+
+
+def _page_course_id(soup, html: str) -> int | None:
+    """Course id of a Moodle page: ``<body class="... course-<id> ...">``,
+    else ``M.cfg.courseId``. Id 1 is the site front page, not a course."""
+    body = soup.find("body")
+    for cls in (body.get("class") or []) if body else []:
+        m = _BODY_COURSE_CLASS_RE.match(cls)
+        if m:
+            cid = int(m.group(1))
+            return cid if cid > 1 else None
+    m = _MCFG_COURSE_ID_RE.search(html or "")
+    if m and int(m.group(1)) > 1:
+        return int(m.group(1))
+    return None
+
+
+def _parse_assignment_status(html: str, base_url: str, cmid: int,
+                             include_description: bool = False) -> dict:
+    """Parse the submission-status summary table on an assign view page.
+
+    With ``include_description``, also return the assignment's description
+    text and the files attached to it (the "INFORMATION" block).
+    """
     soup = BeautifulSoup(html, "lxml")
     table = (soup.find("table", class_=re.compile("submissionsummarytable"))
              or soup.find("table", class_=re.compile("submissionstatustable")))
@@ -441,7 +465,7 @@ def _parse_assignment_status(html: str, base_url: str, cmid: int) -> dict:
     if remaining:
         is_overdue = "overdue" in remaining.lower()
 
-    return {
+    out = {
         "cmid": int(cmid),
         "name": name,
         "item_type": "assign",
@@ -455,17 +479,29 @@ def _parse_assignment_status(html: str, base_url: str, cmid: int) -> dict:
         "last_modified": None if last_mod in (None, "-", "") else last_mod,
         "grade": grade,
         "status_found": table is not None,
+        "course_id": _page_course_id(soup, html),
     }
+    if include_description:
+        from . import documents  # deferred: documents imports this module
+
+        intro = documents.parse_intro(html, base_url)
+        out["description"] = intro["text"]
+        out["attachments"] = intro["files"]
+        if intro["images"]:
+            out["images"] = intro["images"]
+    return out
 
 
-def get_assignment_status(session, base_url, cmid) -> dict:
+def get_assignment_status(session, base_url, cmid,
+                          include_description: bool = False) -> dict:
     """Scrape /mod/assign/view.php?id=<cmid> for its submission status."""
     r = session.get(f"{base_url}/mod/assign/view.php",
                     params={"id": cmid}, timeout=30)
     r.raise_for_status()
     if "/login/index.php" in r.url:
         raise SessionExpired("notloggedin", "redirected to login page")
-    return _parse_assignment_status(r.text, base_url, int(cmid))
+    return _parse_assignment_status(r.text, base_url, int(cmid),
+                                    include_description=include_description)
 
 
 # --- images in course content -----------------------------------------------
